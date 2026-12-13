@@ -35,8 +35,8 @@ def test_malformed_batch_falls_back_to_per_paper(monkeypatch, llm):
     calls = []
 
     def stub_chat(client, llm_params, system, prompt):
-        calls.append(prompt)
-        if "JSON" in prompt:
+        calls.append((system, prompt))
+        if "JSON" in system:
             raise ValueError("bad json")
         return "fallback teaser"
 
@@ -171,21 +171,33 @@ def test_client_counts_failed_requests_too(llm):
 
 def test_prompts_ask_for_two_thirds_of_the_limit_and_no_questions(monkeypatch, llm):
     llm.teaser_char_limit = 150
-    prompts = []
+    llm.teaser_batch_size = 2
+    calls = []
 
     def stub_chat(client, llm_params, system, prompt):
-        prompts.append(prompt)
-        if len(prompts) == 1:
+        calls.append((system, prompt))
+        if len(calls) == 1:
             return "teaser"
         return json.dumps([{"index": 0, "teaser": "teaser"}, {"index": 1, "teaser": "teaser"}])
 
     monkeypatch.setattr(teaser_module, "_chat", stub_chat)
     teaser_module.generate_teaser(object(), llm, "T", "A")
-    teaser_module.generate_teasers_batch(object(), llm, [make_sample_paper(), make_sample_paper()])
-    assert len(prompts) == 2
-    for prompt in prompts:
-        assert "100 個字以內" in prompt
-        assert "不要用問句" in prompt
+    teaser_module.generate_teasers_batch(
+        object(),
+        llm,
+        [make_sample_paper(title=f"P{i}", abstract=f"A{i}") for i in range(4)],
+    )
+    assert len(calls) == 3
+    for system, prompt in calls:
+        # Static rules live in the system message for prefix caching, not repeated in user prompt
+        assert "100 個字以內" in system
+        assert "不要用問句" in system
+        assert "100 個字以內" not in prompt
+        assert "不要用問句" not in prompt
+    # All batch requests share an identical static system prompt prefix
+    assert calls[1][0] == calls[2][0]
+    assert "JSON" in calls[1][0]
+    assert "論文清單" in calls[1][1]
 
 
 def test_tex_escapes_copied_from_the_abstract_are_undone(monkeypatch, llm):

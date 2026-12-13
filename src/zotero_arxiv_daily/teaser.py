@@ -25,15 +25,16 @@ REQUEST_RETRIES = 2
 
 class TokenUsage:
     """Requests made through one client, failed ones included, and the
-    tokens the API reported for those that succeeded. A normal run of 100
-    papers is 10 requests, about 33,000 prompt tokens (nine tenths of them
-    the abstracts themselves) and 8,000 completion tokens; a number far
-    above that means requests are being repeated."""
+    tokens the API reported for those that succeeded. With 60 papers and
+    batch size 20 a normal run is 3 requests with a shared static system
+    message for prefix caching; a number far above that means requests are
+    being repeated."""
 
     def __init__(self) -> None:
         self.requests = 0
         self.prompt_tokens = 0
         self.completion_tokens = 0
+        self.cached_prompt_tokens = 0
         self._lock = threading.Lock()
 
     def count_request(self) -> None:
@@ -43,9 +44,12 @@ class TokenUsage:
     def add(self, usage) -> None:
         if usage is None:  # not every OpenAI-compatible server reports usage
             return
+        details = getattr(usage, "prompt_tokens_details", None)
+        cached = getattr(details, "cached_tokens", 0) if details is not None else 0
         with self._lock:
             self.prompt_tokens += usage.prompt_tokens or 0
             self.completion_tokens += usage.completion_tokens or 0
+            self.cached_prompt_tokens += cached or 0
 
 
 def make_llm_client(llm: LlmConfig) -> OpenAI:
@@ -126,18 +130,38 @@ def _requirements(llm: LlmConfig, each: str) -> str:
     )
 
 
-def generate_teaser(client: OpenAI, llm: LlmConfig, title: str, abstract: str) -> str:
-    prompt = (
-        "你是嚴謹的學術每日摘要編輯。請寫一段極短速覽。\n"
+def _single_system_prompt(llm: LlmConfig) -> str:
+    """Static instructions placed in the system message to maximize prefix caching."""
+    role = llm.system_prompt or "你是嚴謹的學術每日摘要編輯。請寫一段極短速覽。"
+    return (
+        f"{role}\n"
         f"{_READER}\n\n"
         "要求：\n"
         f"{_requirements(llm, '')}"
         "- 不要使用 Markdown。\n"
-        "- 只輸出速覽文字。\n\n"
-        f"可用資料：\n"
-        f"{_paper_context(_clip(title, 500), _clip(abstract, 3000))}"
+        "- 只輸出速覽文字。"
     )
-    teaser = _plain(_chat(client, llm, "你是一個精簡的學術摘要專家。", prompt)).strip()
+
+
+def _batch_system_prompt(llm: LlmConfig) -> str:
+    """Static batch instructions placed in the system message so every batch
+    shares an identical cacheable prefix."""
+    role = llm.system_prompt or "你是嚴謹的學術每日摘要編輯。請為下列每一篇論文各寫一段極短速覽。"
+    return (
+        f"{role}\n"
+        f"{_READER}\n\n"
+        "要求：\n"
+        f"{_requirements(llm, '每段')}"
+        "- 輸出 JSON 陣列，依論文編號排序，格式："
+        '[{"index": 0, "teaser": "..."}, {"index": 1, "teaser": "..."}]\n'
+        "- 只輸出 JSON，不要其他文字。"
+    )
+
+
+def generate_teaser(client: OpenAI, llm: LlmConfig, title: str, abstract: str) -> str:
+    system = _single_system_prompt(llm)
+    prompt = f"可用資料：\n{_paper_context(_clip(title, 500), _clip(abstract, 3000))}"
+    teaser = _plain(_chat(client, llm, system, prompt)).strip()
     return teaser[: llm.teaser_char_limit].rstrip()
 
 
@@ -146,17 +170,9 @@ def _teasers_for_batch(client: OpenAI, llm: LlmConfig, batch: list) -> dict[int,
         f"[{i}] " + _paper_context(_clip(p.title, 500), _clip(p.abstract or "", 2000))
         for i, p in enumerate(batch)
     ]
-    prompt = (
-        "你是嚴謹的學術每日摘要編輯。請為下列每一篇論文各寫一段極短速覽。\n"
-        f"{_READER}\n\n"
-        "要求：\n"
-        f"{_requirements(llm, '每段')}"
-        "- 輸出 JSON 陣列，依論文編號排序，格式："
-        '[{"index": 0, "teaser": "..."}, {"index": 1, "teaser": "..."}]\n'
-        "- 只輸出 JSON，不要其他文字。\n\n"
-        "論文清單：\n" + "\n\n".join(lines)
-    )
-    raw = _chat(client, llm, "你是一個精簡的學術摘要專家。", prompt)
+    system = _batch_system_prompt(llm)
+    prompt = "論文清單：\n" + "\n\n".join(lines)
+    raw = _chat(client, llm, system, prompt)
     start, end = raw.find("["), raw.rfind("]")
     parsed = json.loads(raw[start : end + 1])
     if isinstance(parsed, dict):

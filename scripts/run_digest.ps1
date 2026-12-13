@@ -160,7 +160,9 @@ function Install-File([string]$source, [string]$destination) {
 # Copies the remote state (dedup history, embedding cache) and outputs back.
 # The remote copy started from ours, so it is never older than ours.
 function Receive-Workspace($name) {
-    Invoke-Ssh $name ('cd /d {0} && {1} -cf pull.tar state output' -f $remoteDir, $remoteTar) |
+    # A run with no new papers returns before creating output (prepare deletes it), so pack it only when present;
+    # state is always pushed, so its absence still fails the pack.
+    Invoke-Ssh $name ('cd /d {0} && (if exist output ({1} -cf pull.tar state output) else ({1} -cf pull.tar state))' -f $remoteDir, $remoteTar) |
         ForEach-Object { Write-Log "  $_" }
     if ($LASTEXITCODE -ne 0) { throw "packing remote state failed (exit $LASTEXITCODE)" }
     $staging = Join-Path $repo ('state\pull-{0}' -f $PID)
@@ -288,7 +290,7 @@ try {
             @{ host = $chosen; started = (Get-Date -Format 'o') } | ConvertTo-Json |
                 Set-Content -LiteralPath $marker -Encoding ASCII
         }
-        Write-Log ('digest run started on {0} (gpt-6.1-terra, reasoning_effort=low){1}' -f $chosen,
+        Write-Log ('digest run started on {0} (gpt-6.3-astra, reasoning_effort=low){1}' -f $chosen,
             $(if ($TestHost) { ', test run without dedup history' } else { '' }))
         Invoke-Ssh $chosen ('{0} -X utf8 -u {1}\scripts\remote_entry.py' -f $remotePython, $remoteDir) $envFile |
             ForEach-Object { Write-Log $_ }
@@ -315,7 +317,7 @@ try {
         # The CUDA environment holds dependencies only; the project itself runs from src.
         $previousEnv['PYTHONPATH'] = [Environment]::GetEnvironmentVariable('PYTHONPATH', 'Process')
         [Environment]::SetEnvironmentVariable('PYTHONPATH', (Join-Path $repo 'src'), 'Process')
-        Write-Log 'no remote host available; digest run started on this PC (gpt-6.1-terra, reasoning_effort=low)'
+        Write-Log 'no remote host available; digest run started on this PC (gpt-6.3-astra, reasoning_effort=low)'
         Invoke-Cmd ('"{0}" -X utf8 -u -m zotero_arxiv_daily.main' -f $localPython) | ForEach-Object { Write-Log $_ }
         $exitCode = $LASTEXITCODE
     }

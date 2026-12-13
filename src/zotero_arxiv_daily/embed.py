@@ -157,6 +157,8 @@ class Ranker:
         self.embedding_cache = (
             EmbeddingCache.load(cache_file, embedder.model_cache_key()) if cache_file else None
         )
+        self._candidate_vectors: dict[int, np.ndarray] = {}
+        self._abstract_vectors: dict[str, np.ndarray] = {}
 
     def _embed_corpus(self, texts: list[str]) -> np.ndarray:
         """Embed corpus texts, reusing cached vectors for unchanged abstracts.
@@ -188,8 +190,18 @@ class Ranker:
         """Score each candidate by its mean cosine similarity to the
         ``NEAREST_PAPERS`` corpus papers closest to it (times 10), and sort
         descending."""
+        if not candidates:
+            self._candidate_vectors.clear()
+            self._abstract_vectors.clear()
+            return []
         corpus_matrix = self._embed_corpus([c.abstract for c in corpus])
         candidate_matrix = np.asarray(self.embedder.embed([c.abstract for c in candidates]), dtype=np.float32)
+        self._candidate_vectors = {
+            id(candidate): vec for candidate, vec in zip(candidates, candidate_matrix)
+        }
+        self._abstract_vectors = {
+            text_key(candidate.abstract or ""): vec for candidate, vec in zip(candidates, candidate_matrix)
+        }
         sim = cosine_similarity(candidate_matrix, corpus_matrix)
         nearest = min(NEAREST_PAPERS, len(corpus))
         scores = np.sort(sim, axis=1)[:, -nearest:].mean(axis=1) * 10
@@ -199,16 +211,37 @@ class Ranker:
 
     def assign_topics(self, papers: list[Paper]) -> None:
         """Greedy threshold clustering over candidate embeddings; clusters with
-        2+ papers get a topic label (the top paper's title) shown in the email."""
+        2+ papers get a topic label (the top paper's title) shown in the email.
+        Reuses embeddings already computed by ``rank()`` when available."""
         if not papers:
             return
-        try:
-            embeddings = np.asarray(
-                self.embedder.embed([f"{p.title}. {p.abstract}" for p in papers]), dtype=np.float32
-            )
-        except Exception as e:
-            logger.warning(f"Topic clustering skipped: {e}")
-            return
+        vectors: list[np.ndarray | None] = []
+        missing_indices: list[int] = []
+        for idx, paper in enumerate(papers):
+            vec = self._candidate_vectors.get(id(paper))
+            if vec is None:
+                vec = self._abstract_vectors.get(text_key(paper.abstract or ""))
+            vectors.append(vec)
+            if vec is None:
+                missing_indices.append(idx)
+
+        if missing_indices:
+            try:
+                missing_embeddings = np.asarray(
+                    self.embedder.embed(
+                        [f"{papers[i].title}. {papers[i].abstract}" for i in missing_indices]
+                    ),
+                    dtype=np.float32,
+                )
+            except Exception as e:
+                logger.warning(f"Topic clustering skipped: {e}")
+                return
+            for idx, vec in zip(missing_indices, missing_embeddings):
+                vectors[idx] = vec
+        else:
+            logger.info(f"Topic clustering reused {len(papers)} candidate embeddings from rank()")
+
+        embeddings = np.stack([v for v in vectors if v is not None]).astype(np.float32, copy=False)
         norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
         norms[norms == 0] = 1.0
         embeddings = embeddings / norms

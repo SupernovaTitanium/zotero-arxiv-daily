@@ -134,6 +134,33 @@ def test_assign_topics_handles_embedder_failure(config):
     assert papers[0].topic is None
 
 
+def test_assign_topics_reuses_rank_vectors_without_reembedding(config):
+    calls = []
+
+    class CountingTableEmbedder(TableEmbedder):
+        def embed(self, texts):
+            calls.append(list(texts))
+            return super().embed(texts)
+
+    config.executor.topic_threshold = 0.9
+    embedder = CountingTableEmbedder({"alpha": [1, 0, 0], "beta": [0, 1, 0]})
+    corpus = [_corpus_paper("alpha corpus")]
+    candidates = [
+        make_sample_paper(title="Alpha One", abstract="alpha first"),
+        make_sample_paper(title="Alpha Two", abstract="alpha second"),
+        make_sample_paper(title="Beta Solo", abstract="beta only"),
+    ]
+    ranker = Ranker(config, embedder)
+    ranked = ranker.rank(candidates, corpus)
+    assert len(calls) == 2  # once for corpus, once for candidates
+
+    ranker.assign_topics(ranked)
+    assert len(calls) == 2  # assign_topics reused rank() vectors with zero extra embed calls
+    assert ranked[0].topic == "Alpha One"
+    assert ranked[1].topic == "Alpha One"
+    assert ranked[2].topic is None
+
+
 def test_model_is_loaded_once(monkeypatch):
     from zotero_arxiv_daily.embed import LocalEmbedder
 
